@@ -5,6 +5,8 @@ VisualStudioVersion = 17.13.36105.23 d17.13
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SharedBanlist", "SharedBanlist.csproj", "{5DE5574C-8A51-4145-9944-585791ECC312}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SharedBanlist.Tests", "Tests\SharedBanlist.Tests.csproj", "{D5D2AC3A-916D-481C-96FB-6D0E1B31ADB7}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -15,6 +17,10 @@ Global
 		{5DE5574C-8A51-4145-9944-585791ECC312}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{5DE5574C-8A51-4145-9944-585791ECC312}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{5DE5574C-8A51-4145-9944-585791ECC312}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D5D2AC3A-916D-481C-96FB-6D0E1B31ADB7}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D5D2AC3A-916D-481C-96FB-6D0E1B31ADB7}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D5D2AC3A-916D-481C-96FB-6D0E1B31ADB7}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D5D2AC3A-916D-481C-96FB-6D0E1B31ADB7}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

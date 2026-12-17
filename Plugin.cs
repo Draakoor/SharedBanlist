@@ -1,12 +1,12 @@
 ﻿using System;
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
-using System.Timers;
 using SharedLibraryCore;
-using SharedLibraryCore.Configuration;
 using SharedLibraryCore.Interfaces;
 using SharedLibraryCore.Database.Models;
 
@@ -15,16 +15,18 @@ namespace SharedBanListPlugin
     public class SharedBanListPlugin : IPlugin
     {
         public string Name => "SharedBanListPlugin";
-        public float Version => 2.0f;
+        public float Version => 2.1f;
         public string Author => "Draakoor";
 
         private readonly HttpClient _httpClient;
         private readonly string _apiEndpoint;
-        private readonly string _apiKey;
         private readonly string _banMethod;
         private readonly bool _logNullClients;
-        private readonly System.Timers.Timer _syncTimer;
-        private IManager _manager;
+        private readonly object _fetchLock = new();
+        private Task<BanList>? _pendingFetch;
+        private readonly PeriodicTimer _syncTimer = new(TimeSpan.FromMinutes(1));
+        private Task _syncTask = Task.CompletedTask;
+        private (int Count, int Skipped)? _lastSummary;
         private readonly string _configPath = Path.Combine(Utilities.OperatingDirectory, "Configuration", "sharedbanlist.json");
         private readonly string _oldConfigPath = Path.Combine(Utilities.OperatingDirectory, "Plugins", "SharedBanList", "config.json");
 
@@ -36,18 +38,18 @@ namespace SharedBanListPlugin
             public bool LogNullClients { get; set; } = false; // Toggle logging of null clients
         }
 
-        public SharedBanListPlugin()
+        public SharedBanListPlugin() : this(null, new HttpClient { Timeout = TimeSpan.FromSeconds(10) })
         {
-            _httpClient = new HttpClient();
-            // Load or generate configuration
-            PluginConfig config = LoadOrGenerateConfig();
+        }
+
+        internal SharedBanListPlugin(PluginConfig? config, HttpClient httpClient)
+        {
+            config ??= LoadOrGenerateConfig();
+            _httpClient = httpClient;
+            _httpClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", config.ApiKey);
             _apiEndpoint = config.ApiEndpoint;
-            _apiKey = config.ApiKey;
             _banMethod = config.BanMethod;
             _logNullClients = config.LogNullClients;
-            _syncTimer = new System.Timers.Timer(60000); // Sync every 60 seconds
-            _syncTimer.Elapsed += async (s, e) => await SyncBansAsync();
-            _syncTimer.AutoReset = true;
         }
 
         private PluginConfig LoadOrGenerateConfig()
@@ -95,7 +97,7 @@ namespace SharedBanListPlugin
             try
             {
                 // Ensure Configuration directory exists
-                string configDir = Path.GetDirectoryName(_configPath);
+                string configDir = Path.GetDirectoryName(_configPath)!;
                 if (!Directory.Exists(configDir))
                 {
                     Directory.CreateDirectory(configDir);
@@ -116,18 +118,17 @@ namespace SharedBanListPlugin
 
         public Task OnLoadAsync(IManager manager)
         {
-            _manager = manager;
-            _syncTimer.Start();
-            Console.WriteLine($"SharedBanListPlugin loaded. Ban method: {_banMethod}, LogNullClients: {_logNullClients}");
+            _syncTask = RunSyncLoopAsync(manager);
+            Console.WriteLine($"SharedBanListPlugin {Version.ToString("0.0", CultureInfo.InvariantCulture)} loaded. Ban method: {_banMethod}, LogNullClients: {_logNullClients}");
             return Task.CompletedTask;
         }
 
-        public Task OnUnloadAsync()
+        public async Task OnUnloadAsync()
         {
-            _syncTimer.Stop();
+            _syncTimer.Dispose();
+            await _syncTask;
             _httpClient.Dispose();
             Console.WriteLine("SharedBanListPlugin unloaded.");
-            return Task.CompletedTask;
         }
 
         public Task OnEventAsync(GameEvent e, Server server)
@@ -161,28 +162,27 @@ namespace SharedBanListPlugin
                 return;
             }
 
-            if (IsBot(e.Target))
+            if (IsBot(e.Target) || string.IsNullOrEmpty(e.Target.IPAddressString))
             {
-                Console.WriteLine($"OnClientBannedAsync: Target {e.Target.Name ?? "Unknown"} is a bot. Skipping ban submission.");
+                Console.WriteLine("OnClientBannedAsync: Skipping bot or target without an IP address.");
                 return;
             }
 
             var ban = new
             {
-                PlayerId = e.Target.NetworkId.ToString(), // Convert to string for JSON
+                PlayerId = e.Target.NetworkId.ToString(CultureInfo.InvariantCulture),
                 PlayerName = e.Target.Name ?? "Unknown",
                 Reason = e.Data?.ToString() ?? "No reason provided",
                 Timestamp = DateTime.UtcNow.ToString("o"),
                 Server = server.ToString(),
-                IpAddress = e.Target.IPAddressString ?? "" // Handle null IP
+                IpAddress = e.Target.IPAddressString
             };
 
-            var content = new StringContent(JsonSerializer.Serialize(ban), Encoding.UTF8, "application/json");
-            _httpClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _apiKey);
+            using var content = new StringContent(JsonSerializer.Serialize(ban), Encoding.UTF8, "application/json");
 
             try
             {
-                var response = await _httpClient.PostAsync(_apiEndpoint, content);
+                using var response = await _httpClient.PostAsync(_apiEndpoint, content);
                 response.EnsureSuccessStatusCode();
                 Console.WriteLine($"Ban for {ban.PlayerName} sent to shared ban list.");
             }
@@ -201,21 +201,19 @@ namespace SharedBanListPlugin
                 return;
             }
 
-            if (IsBot(e.Target))
+            if (IsBot(e.Target) || string.IsNullOrEmpty(e.Target.IPAddressString))
             {
-                Console.WriteLine($"OnClientUnbannedAsync: Target {e.Target.Name ?? "Unknown"} is a bot. Skipping unban submission.");
+                Console.WriteLine("OnClientUnbannedAsync: Skipping bot or target without an IP address.");
                 return;
             }
 
-            var playerId = e.Target.NetworkId.ToString();
+            var playerId = e.Target.NetworkId.ToString(CultureInfo.InvariantCulture);
             var playerName = e.Target.Name ?? "Unknown";
-
-            _httpClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _apiKey);
 
             try
             {
-                var request = new HttpRequestMessage(HttpMethod.Delete, $"{_apiEndpoint}?player_id={Uri.EscapeDataString(playerId)}");
-                var response = await _httpClient.SendAsync(request);
+                using var request = new HttpRequestMessage(HttpMethod.Delete, $"{_apiEndpoint}?player_id={Uri.EscapeDataString(playerId)}");
+                using var response = await _httpClient.SendAsync(request);
 
                 if (!response.IsSuccessStatusCode)
                 {
@@ -234,163 +232,72 @@ namespace SharedBanListPlugin
 
         private async Task OnClientConnectAsync(GameEvent e, Server server)
         {
+            // IW4MAdmin raises Connect with Origin and normally leaves Target unset.
+            var client = e.Origin ?? e.Target;
+            if (client == null)
+            {
+                if (_logNullClients)
+                    Console.WriteLine("OnClientConnectAsync: No connecting client.");
+                return;
+            }
+
             try
             {
-                if (e.Target == null)
-                {
-                    if (_logNullClients)
-                        Console.WriteLine("OnClientConnectAsync: Target client is null. Skipping ban check.");
+                if (IsBot(client))
                     return;
-                }
 
-                if (IsBot(e.Target))
-                {
-                    Console.WriteLine($"OnClientConnectAsync: Client {e.Target.Name ?? "Unknown"} is a bot. Skipping ban check.");
-                    return;
-                }
-
-                if (_banMethod == "ipban" && string.IsNullOrEmpty(e.Target.IPAddressString))
-                {
-                    Console.WriteLine($"OnClientConnectAsync: IP address unavailable for client {e.Target.Name ?? "Unknown"}. Skipping IP ban check.");
-                    return;
-                }
-
-                _httpClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _apiKey);
-                var response = await _httpClient.GetAsync(_apiEndpoint);
-                response.EnsureSuccessStatusCode();
-
-                var bansJson = await response.Content.ReadAsStringAsync();
-                if (string.IsNullOrEmpty(bansJson))
-                {
-                    Console.WriteLine("OnClientConnectAsync: Empty ban list received from API.");
-                    return;
-                }
-
-                var bans = JsonSerializer.Deserialize<Ban[]>(bansJson);
-                if (bans == null || bans.Length == 0)
-                {
-                    Console.WriteLine("OnClientConnectAsync: No bans deserialized from API response.");
-                    return;
-                }
-
-                foreach (var ban in bans)
-                {
-                    if (ban == null || string.IsNullOrEmpty(ban.PlayerId))
-                    {
-                        Console.WriteLine("OnClientConnectAsync: Invalid ban entry (null or missing PlayerId).");
-                        continue;
-                    }
-
-                    if (!long.TryParse(ban.PlayerId, out long playerId))
-                    {
-                        Console.WriteLine($"OnClientConnectAsync: Invalid PlayerId format: {ban.PlayerId}");
-                        continue;
-                    }
-
-                    bool isBanned = e.Target.NetworkId == playerId;
-                    if (_banMethod == "ipban" && !string.IsNullOrEmpty(ban.IpAddress) && !string.IsNullOrEmpty(e.Target.IPAddressString))
-                    {
-                        isBanned |= e.Target.IPAddressString == ban.IpAddress;
-                    }
-
-                    if (isBanned)
-                    {
-                        string command = _banMethod switch
-                        {
-                            "banclient" => $"banclient {ban.PlayerId} SharedBanList: {ban.Reason ?? "No reason provided"}",
-                            "ipban" => ban.IpAddress != null ? $"ban {ban.IpAddress} SharedBanList: {ban.Reason ?? "No reason provided"}" : null,
-                            _ => $"kick {ban.PlayerId} SharedBanList: {ban.Reason ?? "No reason provided"}" // Default to kick
-                        };
-
-                        if (command == null)
-                        {
-                            Console.WriteLine($"OnClientConnectAsync: Skipping ban for {ban.PlayerName ?? "Unknown"} (IP address missing for ipban).");
-                            continue;
-                        }
-
-                        try
-                        {
-                            await Utilities.ExecuteCommandAsync(server, command);
-                            Console.WriteLine($"Enforced ban/kick for {ban.PlayerName ?? "Unknown"} ({ban.PlayerId}) on {server.ToString()} using {_banMethod}");
-                        }
-                        catch (Exception ex)
-                        {
-                            Console.WriteLine($"Failed to execute {_banMethod} for {ban.PlayerName ?? "Unknown"}: {ex.Message}");
-                        }
-                    }
-                }
+                var bans = await FetchBansAsync();
+                await CheckClientAsync(server, client, bans);
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"Failed to check bans on connect for client {e.Target?.Name ?? "Unknown"}: {ex.Message}");
+                Console.WriteLine($"Failed to check shared bans on connect: {ex.Message}");
             }
         }
 
-        private async Task SyncBansAsync()
+        private Task<BanList> FetchBansAsync()
+        {
+            // Share only in-flight reads during a burst of connections. Never cache an old ban after an unban.
+            lock (_fetchLock)
+            {
+                if (_pendingFetch == null || _pendingFetch.IsCompleted)
+                    _pendingFetch = DownloadBansAsync();
+                return _pendingFetch;
+            }
+        }
+
+        private async Task<BanList> DownloadBansAsync()
+        {
+            using var response = await _httpClient.GetAsync(_apiEndpoint);
+            response.EnsureSuccessStatusCode();
+            return BanList.Parse(await response.Content.ReadAsStringAsync());
+        }
+
+        private async Task RunSyncLoopAsync(IManager manager)
+        {
+            while (await _syncTimer.WaitForNextTickAsync())
+                await SyncBansAsync(manager);
+        }
+
+        internal async Task SyncBansAsync(IManager manager)
         {
             try
             {
-                _httpClient.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _apiKey);
-                var response = await _httpClient.GetAsync(_apiEndpoint);
-                response.EnsureSuccessStatusCode();
-
-                var bansJson = await response.Content.ReadAsStringAsync();
-                if (string.IsNullOrEmpty(bansJson))
+                var bans = await FetchBansAsync();
+                var summary = (bans.Count, bans.Skipped);
+                if (summary != _lastSummary)
                 {
-                    Console.WriteLine("SyncBansAsync: Empty ban list received from API.");
-                    return;
+                    Console.WriteLine($"SharedBanListPlugin: {bans.Count} unique bans loaded, {bans.Skipped} invalid entries skipped.");
+                    _lastSummary = summary;
                 }
 
-                var bans = JsonSerializer.Deserialize<Ban[]>(bansJson);
-                if (bans == null || bans.Length == 0)
-                {
-                    Console.WriteLine("SyncBansAsync: No bans deserialized from API response.");
+                if (bans.Count == 0)
                     return;
-                }
 
-                foreach (var ban in bans)
+                foreach (var server in manager.GetServers())
                 {
-                    if (ban == null || string.IsNullOrEmpty(ban.PlayerId))
-                    {
-                        Console.WriteLine("SyncBansAsync: Invalid ban entry (null or missing PlayerId).");
-                        continue;
-                    }
-
-                    if (!long.TryParse(ban.PlayerId, out long playerId))
-                    {
-                        Console.WriteLine($"SyncBansAsync: Invalid PlayerId format: {ban.PlayerId}");
-                        continue;
-                    }
-
-                    foreach (var server in _manager.GetServers())
-                    {
-                        var client = server.GetClientsAsList().FirstOrDefault(c => c != null && !IsBot(c) && (c.NetworkId == playerId || (_banMethod == "ipban" && !string.IsNullOrEmpty(ban.IpAddress) && !string.IsNullOrEmpty(c.IPAddressString) && c.IPAddressString == ban.IpAddress)));
-                        if (client == null)
-                        {
-                            string command = _banMethod switch
-                            {
-                                "banclient" => $"banclient {ban.PlayerId} SharedBanList: {ban.Reason ?? "No reason provided"}",
-                                "ipban" => ban.IpAddress != null ? $"ban {ban.IpAddress} SharedBanList: {ban.Reason ?? "No reason provided"}" : null,
-                                _ => $"kick {ban.PlayerId} SharedBanList: {ban.Reason ?? "No reason provided"}" // Default to kick
-                            };
-
-                            if (command == null)
-                            {
-                                Console.WriteLine($"SyncBansAsync: Skipping ban for {ban.PlayerName ?? "Unknown"} (IP address missing for ipban).");
-                                continue;
-                            }
-
-                            try
-                            {
-                                await Utilities.ExecuteCommandAsync(server, command);
-                                Console.WriteLine($"Applied shared ban/kick for {ban.PlayerName ?? "Unknown"} ({ban.PlayerId}) on {server.ToString()} using {_banMethod}");
-                            }
-                            catch (Exception ex)
-                            {
-                                Console.WriteLine($"Failed to execute {_banMethod} for {ban.PlayerName ?? "Unknown"}: {ex.Message}");
-                            }
-                        }
-                    }
+                    foreach (var client in server.GetClientsAsList())
+                        await CheckClientAsync(server, client, bans);
                 }
             }
             catch (Exception ex)
@@ -399,31 +306,50 @@ namespace SharedBanListPlugin
             }
         }
 
-        private bool IsBot(EFClient client)
+        private async Task CheckClientAsync(Server server, EFClient client, BanList bans)
         {
-            if (client == null)
-                return false;
+            if (!client.IsIngame || client.State != EFClient.ClientState.Connected || IsBot(client))
+                return;
 
-            // Check if IsBot is available; otherwise, use heuristics
-            if (client.GetType().GetProperty("IsBot") != null)
+            var ip = _banMethod == "ipban" ? client.IPAddressString : null;
+            var ban = bans.Find(client.NetworkId, ip);
+            // The player may have left or the slot may have been reused during the HTTP request.
+            if (ban == null || !server.GetClientsAsList().Any(current => ReferenceEquals(current, client)))
+                return;
+
+            try
             {
-                bool? isBot = client.GetType().GetProperty("IsBot")?.GetValue(client) as bool?;
-                if (isBot == true)
-                    return true;
+                var reason = FormatReason(ban.Reason);
+                switch (_banMethod)
+                {
+                    case "banclient":
+                        await server.ExecuteCommandAsync($"banclient {client.TemporalClientNumber} {reason}");
+                        break;
+                    case "ipban" when !string.IsNullOrEmpty(ip) && ip == ban.IpAddress:
+                        await server.ExecuteCommandAsync($"ban {ip} {reason}");
+                        break;
+                    default:
+                        // Let the game-specific parser select the kick command and slot.
+                        // For an ID match with a stale IP, never ban an unrelated address.
+                        client.Kick(reason, server.AsConsoleClient());
+                        break;
+                }
+                Console.WriteLine($"SharedBanListPlugin: Requested enforcement for client #{client.ClientId}.");
             }
-
-            // Heuristic checks for bots
-            return client.NetworkId == 0 || string.IsNullOrEmpty(client.IPAddressString);
+            catch (Exception ex)
+            {
+                Console.WriteLine($"Failed to enforce shared ban for client #{client.ClientId}: {ex.Message}");
+            }
         }
 
-        public class Ban
+        private static string FormatReason(string? reason)
         {
-            public string? PlayerId { get; set; }
-            public string? PlayerName { get; set; }
-            public string? Reason { get; set; }
-            public string? Timestamp { get; set; }
-            public string? Server { get; set; }
-            public string? IpAddress { get; set; }
+            // Keep reasons supplied by other servers on one command line.
+            var text = new string((reason ?? "").Where(c => !char.IsControl(c) && c is not ';' and not '"' and not '\\')
+                .Take(160).ToArray()).Trim();
+            return "SharedBanList: " + (text.Length == 0 ? "No reason provided" : text);
         }
+
+        private static bool IsBot(EFClient client) => client.NetworkId == 0 || client.IsBot;
     }
 }
